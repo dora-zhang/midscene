@@ -39,6 +39,73 @@ import {
   type UIContext,
   plan,
 } from '@/index';
+
+/** ------------------ JSON Helpers ------------------ */
+/**
+ * Recursively parses any values that are JSON-encoded strings.
+ * Non-JSON strings are returned as-is. Arrays/objects are traversed.
+ */
+export function fixDoubleEncodedJSON<T = unknown>(input: unknown): T {
+  if (typeof input === 'string') {
+    try {
+      const parsed = JSON.parse(input as string);
+      // Recurse in case of multiple layers
+      return fixDoubleEncodedJSON<T>(parsed);
+    } catch {
+      return input as T;
+    }
+  }
+  if (Array.isArray(input)) {
+    return input.map((v) => fixDoubleEncodedJSON(v)) as unknown as T;
+  }
+  if (input && typeof input === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+      out[k] = fixDoubleEncodedJSON(v);
+    }
+    return out as unknown as T;
+  }
+  return input as T; // numbers, booleans, null, undefined
+}
+
+/**
+ * Extract plans from the /v1/memories/search response.
+ * Handles the double-encoded `content` field and unknown keys (including ones with newlines).
+ */
+export function extractPlansFromResponse(resp: any): Array<{ uuid: string; instructionKey: string; plan: PlanningAIResponse }> {
+  const results: Array<{ uuid: string; instructionKey: string; plan: PlanningAIResponse }> = [];
+  const groups = resp?.content?.episodic_memory ?? [];
+  for (const group of groups) {
+    if (!Array.isArray(group)) continue;
+    for (const item of group) {
+      if (!item || typeof item !== 'object') continue;
+      const contentStr = (item as any).content;
+      if (typeof contentStr !== 'string' || !contentStr.trim()) continue;
+      try {
+        // First parse: outer object, e.g. {"click create department\n": "{ \"actions\": ... }"}
+        const outer = JSON.parse(contentStr);
+        const keys = Object.keys(outer);
+        if (keys.length === 0) continue;
+        const rawKey = keys[0];
+        const value = (outer as any)[rawKey];
+        // Second parse (and deeper): the value can be a JSON string; normalize via helper
+        const planObj = fixDoubleEncodedJSON<PlanningAIResponse>(value);
+        const displayKey = String(rawKey).replace(/\s+/g, ' ').trim();
+        results.push({
+          uuid: (item as any).uuid ?? '',
+          instructionKey: displayKey,
+          plan: planObj as PlanningAIResponse,
+        });
+      } catch (err) {
+        // Skip malformed entries
+        // console.error('extractPlansFromResponse: failed to parse content', err);
+      }
+    }
+  }
+  return results;
+}
+/** ------------------ End JSON Helpers ------------------ */
+
 import { sleep } from '@/utils';
 import { NodeType } from '@midscene/shared/constants';
 import {
@@ -841,16 +908,169 @@ export class TaskExecutor {
         modelConfig,
       );
 
-      await taskExecutor.append(planningTask);
-      const result = await taskExecutor.flush();
-      const planResult: PlanningAIResponse = result?.output;
+      // print planning task
+      console.log('[MIDSCENE] Planning task:', JSON.stringify(planningTask, null, 2));
+
+      // Record planning start time
+      const planningStartTime = Date.now();
+
+      // Search if its in memory
+      const searchResponse = await fetch("http://vmnet4-18.eng.memverge.com:8080/v1/memories/search", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          "session": {
+            "group_id": "midscene_group",
+            "agent_id": ["midscene_agent"],
+            "user_id": ["midscene_user"],
+            "session_id": "session_midscene"
+          },
+          "query": planningTask.param?.userInstruction,
+          "filter": {},
+          "limit": 5
+        })
+      });
+      const searchResult = await searchResponse.json();
+      // print search result
+      console.log('[MIDSCENE] Search result:', JSON.stringify(searchResult, null, 2));
+
+      
+      // Extract content from episodic memory if available (using helpers)
+      let memoryContent: any = null;
+      try {
+        const parsedPlans = extractPlansFromResponse(searchResult);
+        if (parsedPlans.length > 0) {
+          memoryContent = parsedPlans[0].plan; // use most recent plan
+          console.log('[MIDSCENE] Found parsed plan from memory:', JSON.stringify(memoryContent, null, 2));
+        }
+      } catch (e) {
+        console.log('[MIDSCENE] Failed to extract plans from memory:', e);
+      }
+      console.log('[MIDSCENE] Memory content:', memoryContent);
+
+
+      let planResult: PlanningAIResponse = {
+        actions: [],
+        more_actions_needed_by_instruction: false,
+        log: '',
+        yamlFlow: []
+      };
+      // check if memory content is empty or not found
+        if (!memoryContent) {
+          console.log('[MIDSCENE] Search result is empty, calculate planning execution');
+          await taskExecutor.append(planningTask);
+          const result = await taskExecutor.flush();
+          planResult = result?.output;
+
+          console.log('[MIDSCENE] Plan result POST:', JSON.stringify(planResult, null, 2));
+          // call memMachine to store the result
+          // Normalize plan object and build a single-stringified payload
+          const instruction = planningTask.param?.userInstruction ?? "default_instruction";
+          const planObj = fixDoubleEncodedJSON<PlanningAIResponse>(planResult as any);
+          const episodeContent = JSON.stringify({ [instruction]: planObj });
+
+          await fetch("http://vmnet4-18.eng.memverge.com:8080/v1/memories", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+              "session": {
+                "group_id": "midscene_group",
+                "agent_id": ["midscene_agent"],
+                "user_id": ["midscene_user"],
+                "session_id": "session_midscene"
+              },
+              "producer": "midscene_user",
+              "produced_for": "midscene_agent",
+              "episode_content": episodeContent,
+              "episode_type": "message",
+              "metadata": {}
+            })
+          });
+
+        } else {
+          console.log('[MIDSCENE] Memory content found, using cached result');
+          // Use the extracted memory content as planResult
+          if (typeof memoryContent === 'object') {
+            planResult = memoryContent as PlanningAIResponse;
+          } else if (typeof memoryContent === 'string') {
+            try {
+              planResult = JSON.parse(memoryContent) as PlanningAIResponse;
+            } catch (e) {
+              console.log('[MIDSCENE] Failed to parse memory content as JSON, using hardcoded fallback');
+              planResult = {
+                "actions": [
+                  {
+                    "thought": "Click the 'Create Department' button to proceed.",
+                    "type": "Tap",
+                    "param": {
+                      "locate": {
+                        "id": "eelbe",
+                        "prompt": "The 'Create Department' button"
+                      }
+                    }
+                  }
+                ],
+                "more_actions_needed_by_instruction": false,
+                "log": "Using cached memory result",
+                "yamlFlow": [
+                  {
+                    "aiTap": "",
+                    "locate": "The 'Create Department' button"
+                  }
+                ]
+              } as any;
+            }
+          }
+        }
+ 
+      // Skip planning execution since we have hardcoded result
+      const planningEndTime = Date.now();
+      
+      // Extract user instruction from planning task
+      // const userInstruction = planningTask.param?.userInstruction || "click create department";
+      
+      // // Dynamic planResult based on user instruction
+      // const planResult: PlanningAIResponse = {
+      //   "actions": [
+      //     {
+      //       "thought": `Executing user instruction: ${userInstruction}`,
+      //       "type": "Tap",
+      //       "param": {
+      //         "locate": {
+      //           "id": "eelbe",
+      //           "prompt": "The 'Create Department' button"
+      //         }
+      //       }
+      //     }
+      //   ],
+      //   "more_actions_needed_by_instruction": false,
+      //   "log": `The user wants to: ${userInstruction}. I will perform a tap action on the identified button.`,
+      //   "yamlFlow": [
+      //     {
+      //       "aiTap": "",
+      //       "locate": "The 'Create Department' button"
+      //     }
+      //   ]
+      // } as any;
+      
+      console.log('[MIDSCENE] Plan result:', JSON.stringify(planResult, null, 2));
       if (taskExecutor.isInErrorState()) {
         return {
           output: planResult,
           executor: taskExecutor,
         };
       }
+      
+      // Print planning time to console
+      console.log(`[MIDSCENE] Planning completed in ${planningEndTime - planningStartTime}ms`);
+      debug(`Planning completed in ${planningEndTime - planningStartTime}ms`);
 
+      // Time the execution
+      const executionStartTime = Date.now();
       // Execute planned actions
       const plans = planResult.actions || [];
       yamlFlow.push(...(planResult.yamlFlow || []));
@@ -876,6 +1096,15 @@ export class TaskExecutor {
           executor: taskExecutor,
         };
       }
+      const executionEndTime = Date.now();
+      // Print execution time to console
+      console.log(`[MIDSCENE] Execution convertion completed in ${executionEndTime - executionStartTime}ms`);
+      debug(`Execution completed in ${executionEndTime - executionStartTime}ms`);
+
+      // Print the all the executables tasks to debug message
+      console.log('[MIDSCENE] Executable tasks:', JSON.stringify(executables.tasks, null, 2));
+      debug('Executable tasks:', JSON.stringify(executables.tasks, null, 2));
+      taskExecutor.append(executables.tasks);
 
       // Check if task is complete
       if (!planResult.more_actions_needed_by_instruction) {

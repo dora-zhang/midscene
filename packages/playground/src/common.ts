@@ -161,6 +161,11 @@ export async function executeAction(
   value: FormValue,
   options: ExecutionOptions,
 ): Promise<unknown> {
+  // Print message to UI before AI processing
+  if (activeAgent.onTaskStartTip) {
+    await activeAgent.onTaskStartTip('connect to MemMachine');
+  }
+
   const action = actionSpace?.find(
     (a: DeviceAction<unknown>) =>
       a.interfaceAlias === actionType || a.name === actionType,
